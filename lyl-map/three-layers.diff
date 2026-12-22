@@ -1,0 +1,1497 @@
+diff --git a/apps/web/package.json b/apps/web/package.json
+index 82aa2db..1323311 100644
+--- a/apps/web/package.json
++++ b/apps/web/package.json
+@@ -6,7 +6,9 @@
+     "build": "next build",
+     "start": "next start",
+     "typecheck": "tsc --noEmit",
+-    "refresh-cms": "node scripts/refresh-cms.mjs"
++    "refresh-cms": "node scripts/refresh-cms.mjs",
++    "refresh-carehomes": "node scripts/refresh-carehomes.mjs",
++    "refresh-hospice": "node scripts/refresh-hospice.mjs"
+   },
+   "dependencies": {
+     "@base-ui/react": "^1.3.0",
+diff --git a/apps/web/scripts/lib/util.mjs b/apps/web/scripts/lib/util.mjs
+new file mode 100644
+index 0000000..42dc4b8
+--- /dev/null
++++ b/apps/web/scripts/lib/util.mjs
+@@ -0,0 +1,111 @@
++/**
++ * Shared helpers for the monthly data import scripts (run by GitHub Actions,
++ * never by site visitors).
++ */
++import { mkdir, writeFile, readFile } from 'node:fs/promises';
++import path from 'node:path';
++import { fileURLToPath } from 'node:url';
++
++const here = path.dirname(fileURLToPath(import.meta.url));
++export const dataRoot = path.join(here, '..', '..', 'public', 'data');
++
++// Some government CDNs reject Node's default User-Agent.
++export const HEADERS = {
++  Accept: '*/*',
++  'User-Agent': 'Mozilla/5.0 (compatible; LYLMapMonthlyImport/1.0; +https://www.loveyourlongevity.com)',
++};
++
++export async function getText(url, { tries = 4, timeout = 180000, init = {} } = {}) {
++  for (let i = 1; ; i++) {
++    try {
++      const res = await fetch(url, {
++        ...init,
++        headers: { ...HEADERS, ...(init.headers ?? {}) },
++        signal: AbortSignal.timeout(timeout),
++      });
++      if (!res.ok) throw new Error(`HTTP ${res.status} for ${url.split('?')[0]}`);
++      return await res.text();
++    } catch (err) {
++      if (i >= tries) throw err;
++      console.warn(`  retry ${i}: ${err.message}`);
++      await new Promise((r) => setTimeout(r, 2000 * i));
++    }
++  }
++}
++
++export async function getJson(url, opts) {
++  return JSON.parse(await getText(url, opts));
++}
++
++/** RFC 4180 CSV parser. Returns an array of string arrays. */
++export function parseCsv(text) {
++  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
++  const rows = [];
++  let row = [];
++  let field = '';
++  let inQuotes = false;
++  for (let i = 0; i < text.length; i++) {
++    const c = text[i];
++    if (inQuotes) {
++      if (c === '"') {
++        if (text[i + 1] === '"') {
++          field += '"';
++          i++;
++        } else inQuotes = false;
++      } else field += c;
++    } else if (c === '"') inQuotes = true;
++    else if (c === ',') {
++      row.push(field);
++      field = '';
++    } else if (c === '\n' || c === '\r') {
++      if (c === '\r' && text[i + 1] === '\n') i++;
++      row.push(field);
++      field = '';
++      if (row.length > 1 || row[0] !== '') rows.push(row);
++      row = [];
++    } else field += c;
++  }
++  if (field !== '' || row.length) {
++    row.push(field);
++    rows.push(row);
++  }
++  return rows;
++}
++
++/** CSV text -> array of objects keyed by trimmed header name. */
++export function csvObjects(text) {
++  const rows = parseCsv(text);
++  const header = rows.shift().map((h) => h.trim());
++  return { header, rows: rows.map((r) => Object.fromEntries(header.map((h, i) => [h, (r[i] ?? '').trim()]))), raw: rows };
++}
++
++export const num = (v) => {
++  const n = parseInt(String(v ?? '').replace(/[^0-9-]/g, ''), 10);
++  return Number.isFinite(n) ? n : 0;
++};
++
++export const titleCase = (s) =>
++  String(s ?? '')
++    .toLowerCase()
++    .replace(/\b([a-z])/g, (m) => m.toUpperCase())
++    .trim();
++
++export function validCoord(lat, lng) {
++  return Number.isFinite(lat) && Number.isFinite(lng) && lat >= 17 && lat <= 72 && lng >= -180 && lng <= -60;
++}
++
++export async function writeJson(relPath, value) {
++  const file = path.join(dataRoot, relPath);
++  await mkdir(path.dirname(file), { recursive: true });
++  await writeFile(file, JSON.stringify(value));
++}
++
++export async function readJson(relPath, fallback) {
++  try {
++    return JSON.parse(await readFile(path.join(dataRoot, relPath), 'utf8'));
++  } catch {
++    return fallback;
++  }
++}
++
++export const today = () => new Date().toISOString().slice(0, 10);
+diff --git a/apps/web/scripts/refresh-carehomes.mjs b/apps/web/scripts/refresh-carehomes.mjs
+new file mode 100644
+index 0000000..5c58327
+--- /dev/null
++++ b/apps/web/scripts/refresh-carehomes.mjs
+@@ -0,0 +1,130 @@
++#!/usr/bin/env node
++/**
++ * Monthly import: California care homes (assisted living, memory care,
++ * board-and-care).
++ *
++ * Sources (California Department of Social Services, Community Care Licensing):
++ *   1. Transparency Website downloads: licence status, capacity, visit,
++ *      complaint and citation counts for Residential Care Facilities for the
++ *      Elderly and Adult Residential Facilities.
++ *   2. CalHHS Open Data "Community Care Licensing Facilities": coordinates.
++ * Joined on the facility (licence) number.
++ *
++ * Output: public/data/carehomes/CA.json + meta.json
++ * Usage (from apps/web): npm run refresh-carehomes
++ */
++import { randomUUID } from 'node:crypto';
++import { getText, getJson, csvObjects, num, titleCase, validCoord, writeJson, today } from './lib/util.mjs';
++
++const TRANSPARENCY = 'https://www.ccld.dss.ca.gov/transparencyapi/api/DownloadStateData';
++const FILES = [
++  { id: 'ResidentialElderCareFacility', kind: 'rcfe' },
++  { id: 'AdultResidentialFacilities', kind: 'arf' },
++];
++const CHHS = 'https://data.chhs.ca.gov/api/3/action/datastore_search';
++const COORD_RESOURCE = '0b4a7ed1-4d91-4401-b22c-e539e22e634a';
++const DETAIL_URL = 'https://www.ccld.dss.ca.gov/carefacilitysearch/FacDetail/';
++
++/** Facility numbers appear with and without leading zeros. */
++const key = (n) => String(n ?? '').replace(/\D/g, '').replace(/^0+/, '');
++
++async function loadCoordinates() {
++  const coords = new Map();
++  const PAGE = 32000;
++  for (let offset = 0; ; offset += PAGE) {
++    const url = `${CHHS}?resource_id=${COORD_RESOURCE}&limit=${PAGE}&offset=${offset}&fields=FAC_NBR,FAC_LATITUDE,FAC_LONGITUDE`;
++    const json = await getJson(url);
++    const recs = json?.result?.records ?? [];
++    for (const r of recs) {
++      const lat = parseFloat(r.FAC_LATITUDE);
++      const lng = parseFloat(r.FAC_LONGITUDE);
++      if (validCoord(lat, lng)) coords.set(key(r.FAC_NBR), [Math.round(lat * 1e5) / 1e5, Math.round(lng * 1e5) / 1e5]);
++    }
++    if (recs.length < PAGE) break;
++  }
++  return coords;
++}
++
++function licenseStatus(raw) {
++  const s = raw.toUpperCase();
++  if (/CLOSED|UNLICENSED|REVOKED|FORFEIT/.test(s) && !/PENDING/.test(s)) return null; // not operating
++  if (/REVOCATION/.test(s)) return 'Revocation Action Pending';
++  if (/SUSPEN/.test(s)) return 'Suspended';
++  if (/PROBATION/.test(s)) return 'Probation';
++  if (/PENDING/.test(s)) return 'Pending';
++  if (/LICENSED|ACTIVE/.test(s)) return 'Active';
++  return titleCase(raw) || 'Unknown';
++}
++
++console.log('California care homes: downloading coordinates…');
++const coords = await loadCoordinates();
++console.log(`  ${coords.size} facilities with coordinates`);
++
++const out = [];
++const stats = { total: 0, closed: 0, noCoords: 0 };
++for (const file of FILES) {
++  console.log(`Downloading ${file.id}…`);
++  const text = await getText(`${TRANSPARENCY}?id=${file.id}&GUID=${randomUUID()}`, { timeout: 600000 });
++  const { rows } = csvObjects(text);
++  console.log(`  ${rows.length} rows`);
++  for (const r of rows) {
++    stats.total++;
++    const status = licenseStatus(r['Facility Status'] ?? '');
++    if (!status || (r['Closed Date'] ?? '') !== '') {
++      stats.closed++;
++      continue;
++    }
++    const id = key(r['Facility Number']);
++    const xy = coords.get(id);
++    if (!xy) {
++      stats.noCoords++;
++      continue;
++    }
++    const citA = num(r['Inspect TypeA']) + num(r['Other TypeA']) + num(r['Complaint Type A']);
++    const citB = num(r['Inspect TypeB']) + num(r['Other TypeB']) + num(r['Complaint Type B']);
++    out.push({
++      id,
++      kind: file.kind,
++      type: titleCase(r['Facility Type']),
++      name: (r['Facility Name'] ?? '').trim(),
++      address: titleCase(r['Facility Address']),
++      city: titleCase(r['Facility City']),
++      zip: String(r['Facility Zip'] ?? '').slice(0, 5),
++      county: titleCase(r['County Name']),
++      licensee: titleCase(r['Licensee']),
++      lat: xy[0],
++      lng: xy[1],
++      capacity: num(r['Facility Capacity']),
++      licenseStatus: status,
++      licensedSince: r['License First Date'] ?? '',
++      lastVisit: r['Last Visit Date'] ?? '',
++      visits: {
++        inspection: num(r['Inspection Visits']),
++        complaint: num(r['Complaint Visits']),
++        other: num(r['Other Visits']),
++        total: num(r['Total Visits']),
++      },
++      substantiated: num(r['Substantiated Allegations']),
++      totalAllegations: num(r['Total Allegations']),
++      citationsA: citA,
++      citationsB: citB,
++      detailUrl: DETAIL_URL + String(r['Facility Number'] ?? '').replace(/\D/g, ''),
++    });
++  }
++}
++
++if (out.length < 1000) throw new Error(`Only ${out.length} care homes produced — refusing to overwrite existing data`);
++
++const generatedAt = new Date().toISOString();
++const meta = {
++  layer: 'carehomes',
++  source: 'California Department of Social Services, Community Care Licensing Division',
++  dataDate: today(),
++  generatedAt,
++  total: out.length,
++  states: { CA: out.length },
++  stats,
++};
++await writeJson('carehomes/CA.json', { state: 'CA', layer: 'carehomes', dataDate: meta.dataDate, generatedAt, facilities: out });
++await writeJson('carehomes/meta.json', meta);
++console.log(`Wrote ${out.length} California care homes`, stats);
+diff --git a/apps/web/scripts/refresh-hospice.mjs b/apps/web/scripts/refresh-hospice.mjs
+new file mode 100644
+index 0000000..717994c
+--- /dev/null
++++ b/apps/web/scripts/refresh-hospice.mjs
+@@ -0,0 +1,197 @@
++#!/usr/bin/env node
++/**
++ * Monthly import: hospices (all states), with California verification.
++ *
++ * Sources:
++ *   Centers for Medicare & Medicaid Services Provider Data Catalog
++ *     - Hospice - General Information (yc9t-dgbk): name, address
++ *     - Hospice - Provider Data (252m-zfp9): clinical quality measures
++ *     - Hospice care - Provider CAHPS Hospice Survey Data (gxki-hrr8): family caregiver survey
++ *   California Department of Public Health, Licensed and Certified Healthcare
++ *     Facility Listing (CalHHS Open Data): coordinates + state facility ID for CA
++ *   U.S. Census Bureau batch geocoder: coordinates for every other state
++ *     (results cached in public/data/hospice/geocode-cache.json, so an address
++ *     is only looked up once).
++ *
++ * Output: public/data/hospice/<STATE>.json + meta.json
++ * Usage (from apps/web): npm run refresh-hospice
++ */
++import { getText, getJson, csvObjects, parseCsv, titleCase, validCoord, writeJson, readJson, HEADERS } from './lib/util.mjs';
++
++const CMS = 'https://data.cms.gov/provider-data/api/1';
++const GENERAL = 'yc9t-dgbk';
++const QUALITY = '252m-zfp9';
++const CAHPS = 'gxki-hrr8';
++const CHHS = 'https://data.chhs.ca.gov/api/3/action/datastore_search';
++const CDPH_RESOURCE = 'f0ae5731-fef8-417f-839d-54a0ed3a126e';
++const CENSUS = 'https://geocoding.geo.census.gov/geocoder/locations/addressbatch';
++
++/** Clinical measures shown on a pin (matched on the measure name CMS publishes). */
++const QUALITY_KEEP = /pain screening|pain assessment|dyspnea|treatment preferences|beliefs|comprehensive assessment|bowel regimen/i;
++
++const lower = (o) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k.toLowerCase().replace(/[^a-z0-9]+/g, '_'), v]));
++const ccnOf = (r) => String(r.cms_certification_number_ccn ?? r.ccn ?? '').trim();
++
++/** Whole dataset as objects, via the CSV download CMS lists in its catalog. */
++async function cmsDataset(id) {
++  const meta = await getJson(`${CMS}/metastore/schemas/dataset/items/${id}?show-reference-ids=false`);
++  const dist = Array.isArray(meta.distribution) ? meta.distribution[0] : meta.distribution;
++  const url = dist?.downloadURL ?? dist?.data?.downloadURL;
++  if (!url) throw new Error(`No download URL in CMS catalog for ${id}`);
++  const { rows } = csvObjects(await getText(url, { timeout: 900000 }));
++  return { rows: rows.map(lower), modified: meta.modified ?? null };
++}
++
++console.log('Hospice: general information…');
++const general = await cmsDataset(GENERAL);
++console.log(`  ${general.rows.length} hospices`);
++
++console.log('Hospice: quality measures…');
++const quality = await cmsDataset(QUALITY);
++const measures = new Map();
++for (const r of quality.rows) {
++  const code = String(r.measure_code ?? '');
++  if (!/_OBSERVED$/i.test(code) || !QUALITY_KEEP.test(r.measure_name ?? '')) continue;
++  const score = parseFloat(r.score);
++  if (!Number.isFinite(score)) continue;
++  const list = measures.get(ccnOf(r)) ?? [];
++  list.push({ name: r.measure_name, score: Math.round(score * 10) / 10, unit: '%', period: r.measure_date_range ?? '' });
++  measures.set(ccnOf(r), list);
++}
++console.log(`  quality measures for ${measures.size} hospices (${quality.rows.length} rows read)`);
++
++console.log('Hospice: family caregiver survey…');
++const survey = new Map();
++const stars = new Map();
++try {
++  const cahps = await cmsDataset(CAHPS);
++  for (const r of cahps.rows) {
++    const code = String(r.measure_code ?? '');
++    const name = String(r.measure_name ?? '');
++    const star = parseFloat(r.star_rating ?? '');
++    if (/star/i.test(code) || /star rating/i.test(name)) {
++      const v = Number.isFinite(star) ? star : parseFloat(r.score);
++      if (Number.isFinite(v) && v >= 1 && v <= 5) stars.set(ccnOf(r), v);
++      continue;
++    }
++    // "Top box" = share of families giving the best answer
++    if (!/_TBV$/i.test(code)) continue;
++    const score = parseFloat(r.score);
++    if (!Number.isFinite(score)) continue;
++    const list = survey.get(ccnOf(r)) ?? [];
++    list.push({ name, score: Math.round(score), unit: '%', period: r.measure_date_range ?? r.date ?? '' });
++    survey.set(ccnOf(r), list);
++  }
++  console.log(`  survey scores for ${survey.size} hospices, star ratings for ${stars.size}`);
++  if (cahps.rows[0]) console.log('  survey columns:', Object.keys(cahps.rows[0]).join(', '));
++} catch (e) {
++  console.warn('  family survey data skipped:', e.message);
++}
++
++console.log('Hospice: California state listing (coordinates + state facility ID)…');
++const cdph = new Map();
++try {
++  const PAGE = 32000;
++  for (let offset = 0; ; offset += PAGE) {
++    const json = await getJson(`${CHHS}?resource_id=${CDPH_RESOURCE}&limit=${PAGE}&offset=${offset}&fields=CCN,FACID,LATITUDE,LONGITUDE,LICENSE_STATUS_DESCRIPTION`);
++    const recs = json?.result?.records ?? [];
++    for (const r of recs) {
++      const ccn = String(r.CCN ?? '').trim();
++      if (!ccn) continue;
++      cdph.set(ccn.padStart(6, '0'), { facid: String(r.FACID ?? '').trim(), lat: parseFloat(r.LATITUDE), lng: parseFloat(r.LONGITUDE), license: r.LICENSE_STATUS_DESCRIPTION ?? '' });
++    }
++    if (recs.length < PAGE) break;
++  }
++  console.log(`  ${cdph.size} California facilities with a federal certification number`);
++} catch (e) {
++  console.warn('  California listing skipped:', e.message);
++}
++
++// ── Coordinates ──────────────────────────────────────────────────────────────
++const cache = await readJson('hospice/geocode-cache.json', {});
++const addrKey = (r) => `${ccnOf(r)}|${r.address_line_1}|${r.citytown}|${r.state}|${r.zip_code}`.toUpperCase();
++const need = [];
++for (const r of general.rows) {
++  const ca = cdph.get(ccnOf(r).padStart(6, '0'));
++  if (ca && validCoord(ca.lat, ca.lng)) continue;
++  if (!(addrKey(r) in cache)) need.push(r);
++}
++console.log(`Geocoding ${need.length} new addresses with the U.S. Census geocoder…`);
++for (let i = 0; i < need.length; i += 1000) {
++  const batch = need.slice(i, i + 1000);
++  const csv = batch
++    .map((r, j) => [i + j, r.address_line_1, r.citytown, r.state, String(r.zip_code).slice(0, 5)].map((v) => `"${String(v ?? '').replace(/"/g, '')}"`).join(','))
++    .join('\n');
++  const form = new FormData();
++  form.set('benchmark', 'Public_AR_Current');
++  form.set('addressFile', new Blob([csv], { type: 'text/csv' }), 'addresses.csv');
++  try {
++    const res = await fetch(CENSUS, { method: 'POST', body: form, headers: { 'User-Agent': HEADERS['User-Agent'] }, signal: AbortSignal.timeout(900000) });
++    if (!res.ok) throw new Error(`HTTP ${res.status}`);
++    for (const row of parseCsv(await res.text())) {
++      const rec = batch[Number(row[0]) - i];
++      if (!rec) continue;
++      const [lng, lat] = String(row[5] ?? '').split(',').map(Number);
++      cache[addrKey(rec)] = row[2] === 'Match' && validCoord(lat, lng) ? [Math.round(lat * 1e5) / 1e5, Math.round(lng * 1e5) / 1e5] : null;
++    }
++    console.log(`  ${Math.min(i + 1000, need.length)}/${need.length}`);
++  } catch (e) {
++    console.warn(`  geocoder batch at ${i} failed (${e.message}); those hospices are retried next month`);
++  }
++}
++await writeJson('hospice/geocode-cache.json', cache);
++
++// ── Output ───────────────────────────────────────────────────────────────────
++const byState = new Map();
++let unmatched = 0;
++for (const r of general.rows) {
++  const ccn = ccnOf(r);
++  const st = String(r.state ?? '').toUpperCase();
++  if (!ccn || !/^[A-Z]{2}$/.test(st)) continue;
++  const ca = cdph.get(ccn.padStart(6, '0'));
++  let xy = ca && validCoord(ca.lat, ca.lng) ? [ca.lat, ca.lng] : cache[addrKey(r)];
++  if (!xy) {
++    unmatched++;
++    continue;
++  }
++  const item = {
++    id: ccn,
++    name: titleCase(r.facility_name),
++    address: titleCase([r.address_line_1, r.address_line_2].filter((v) => v && v !== '-').join(', ')),
++    city: titleCase(r.citytown),
++    zip: String(r.zip_code ?? '').slice(0, 5),
++    county: titleCase(r.countyparish),
++    phone: r.telephone_number ?? '',
++    ownership: r.ownership_type ?? '',
++    certified: r.certification_date ?? '',
++    lat: xy[0],
++    lng: xy[1],
++    stars: stars.get(ccn) ?? null,
++    quality: measures.get(ccn) ?? [],
++    survey: survey.get(ccn) ?? [],
++  };
++  if (ca?.facid) item.caFacilityId = ca.facid;
++  if (!byState.has(st)) byState.set(st, []);
++  byState.get(st).push(item);
++}
++
++const total = [...byState.values()].reduce((n, l) => n + l.length, 0);
++if (total < 2000) throw new Error(`Only ${total} hospices produced — refusing to overwrite existing data`);
++
++const generatedAt = new Date().toISOString();
++const dataDate = (general.modified ?? generatedAt).slice(0, 10);
++const states = {};
++for (const [st, list] of [...byState].sort()) {
++  states[st] = list.length;
++  await writeJson(`hospice/${st}.json`, { state: st, layer: 'hospice', dataDate, generatedAt, facilities: list });
++}
++await writeJson('hospice/meta.json', {
++  layer: 'hospice',
++  source: 'Centers for Medicare & Medicaid Services, Hospice Provider Data and CAHPS Hospice Survey',
++  dataDate,
++  generatedAt,
++  total,
++  unmatched,
++  states,
++});
++console.log(`Wrote ${total} hospices in ${byState.size} states; ${unmatched} left off the map (no coordinates)`);
+diff --git a/apps/web/src/app/api/properties/route.ts b/apps/web/src/app/api/properties/route.ts
+index 3095864..e9a340d 100644
+--- a/apps/web/src/app/api/properties/route.ts
++++ b/apps/web/src/app/api/properties/route.ts
+@@ -1,132 +1,67 @@
+ /**
+- * Properties API — real CMS data only.
++ * Properties API. Serves the map's three layers from saved data only.
+  *
+- * CMS Provider Information dataset (4pq5-n9py) includes latitude/longitude
+- * natively — zero geocoding required.
++ *   ?layer=snf        skilled nursing (default)
++ *   ?layer=carehomes  California care homes
++ *   ?layer=hospice    hospices
++ *   ?state=XX         required to load records
+  *
+- * Strategy:
+- *   State selected  → live CMS (direct, then via the /api/cms-proxy edge function)
+- *                     → static CMS snapshot (public/data/cms/<STATE>.json)
+- *                     → cached DB copy if DATABASE_URL is set
+- *                     → otherwise an empty list with an `error` message
+- *   City only       → cached DB copy if available, otherwise empty + note
+- *   Nothing         → empty list; the map asks the user to choose a state
++ * The saved files (public/data/<layer>/<STATE>.json) are refreshed once a
++ * month by the GitHub workflow "Monthly map data refresh". A visitor request
++ * never calls an outside data source.
+  *
+  * Sample data (mockProperties) is never served in production. `?mock=true`
+  * works only in local development.
+  */
++import { requestOrigin } from '@/lib/server/cms';
++import { loadLayerState, parseLayer } from '@/lib/server/layers';
+ 
+-import type { Property } from '@/data/mockProperties';
+-import { fetchStateFromCMS, requestOrigin, safeQuery } from '@/lib/server/cms';
+-
+-const LOAD_ERROR =
+-  'We could not load care home data right now. Please try again in a few minutes.';
+-const CHOOSE_STATE = 'Choose a state to load care homes from the Centers for Medicare & Medicaid Services federal database.';
+-
+-/** Cached copy from the optional Postgres DB. Returns [] when the DB is unset or fails. */
+-async function fetchFromDB(state?: string, city?: string): Promise<Property[]> {
+-  const rows = await safeQuery((sql) => {
+-    if (state)
+-      return sql`SELECT * FROM properties WHERE state = ${state.toUpperCase()} ORDER BY citation_count DESC LIMIT 2000`;
+-    if (city)
+-      return sql(
+-        'SELECT * FROM properties WHERE LOWER(city) LIKE LOWER($1) ORDER BY citation_count DESC LIMIT 500',
+-        [`%${city}%`]
+-      );
+-    return sql`SELECT * FROM properties ORDER BY last_updated DESC LIMIT 2000`;
+-  });
+-  if (!rows) return [];
+-
+-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+-  return (rows as any[]).map((r) => ({
+-    id: r.id,
+-    name: r.name,
+-    address: r.address,
+-    city: r.city,
+-    state: r.state,
+-    zip: r.zip ?? '',
+-    lat: parseFloat(r.lat),
+-    lng: parseFloat(r.lng),
+-    status: r.status,
+-    citationCount: r.citation_count,
+-    deficiencyTypes: r.deficiency_types ?? [],
+-    staffingRatio: r.staffing_ratio ?? 'Unknown',
+-    cnaPattern: r.cna_pattern ?? '',
+-    weekendCoverage: r.weekend_coverage ?? '',
+-    fallRate: parseFloat(r.fall_rate ?? '0'),
+-    rehospitalizationRate: r.rehospitalization_rate ?? 0,
+-    pressureInjuryRate: r.pressure_injury_rate ?? 0,
+-    monthlyFee: r.monthly_fee ?? 0,
+-    operator: r.operator ?? '',
+-    ownershipChain: r.ownership_chain ?? '',
+-    revenuePerBed: r.revenue_per_bed ?? 0,
+-    remoteMonitorRank: r.remote_monitor_rank ?? 'medium',
+-    inspectionHistory: [],
+-    valueScore: r.value_score ?? 50,
+-    qualityScore: r.quality_score ?? 50,
+-  }));
+-}
++const LOAD_ERROR = 'We could not load this data right now. Please try again in a few minutes.';
++const CHOOSE_STATE = 'Choose a state to load the map.';
++const CA_ONLY = 'Care home data is available for California only right now.';
+ 
+ export async function GET(request: Request) {
+   const url = new URL(request.url);
+   const state = url.searchParams.get('state')?.trim().toUpperCase() || undefined;
+-  const city = url.searchParams.get('city')?.trim() || undefined;
++  const layer = parseLayer(url.searchParams.get('layer'));
+ 
+   if (url.searchParams.get('mock') === 'true' && process.env.NODE_ENV !== 'production') {
+     const { default: mockProperties } = await import('@/data/mockProperties');
+-    return Response.json({ source: 'mock', properties: mockProperties });
++    return Response.json({ source: 'mock', layer, properties: mockProperties });
+   }
+ 
+-  if (state) {
+-    let cmsFailed = false;
+-    try {
+-      const data = await fetchStateFromCMS(state, requestOrigin(request));
+-      if (data.properties.length > 0)
+-        return Response.json(
+-          {
+-            // 'cms' = fetched live from CMS; 'snapshot' = static copy of CMS data
+-            source: data.source,
+-            properties: data.properties,
+-            count: data.properties.length,
+-            dataDate: data.dataDate,
+-          },
+-          {
+-            headers: {
+-              'Cache-Control': 'public, max-age=0, must-revalidate',
+-              // Cache live results for an hour; snapshot results briefly so live is retried.
+-              'Netlify-CDN-Cache-Control':
+-                data.source === 'cms' ? 'public, s-maxage=3600' : 'public, s-maxage=300',
+-              // Keep one cached copy per state
+-              'Netlify-Vary': 'query=state|city',
+-            },
+-          }
+-        );
+-    } catch (e) {
+-      cmsFailed = true;
+-      console.error('[Properties] CMS fetch failed for', state, e);
+-    }
++  if (!state || !/^[A-Z]{2}$/.test(state))
++    return Response.json({ source: 'none', layer, properties: [], count: 0, note: CHOOSE_STATE });
+ 
+-    const dbProps = await fetchFromDB(state);
+-    if (dbProps.length > 0)
+-      return Response.json({
+-        source: 'db',
+-        properties: dbProps,
+-        count: dbProps.length,
+-        note: 'Centers for Medicare & Medicaid Services data is unavailable — showing the most recent saved copy',
+-      });
++  if (layer === 'carehomes' && state !== 'CA')
++    return Response.json({ source: 'none', layer, properties: [], count: 0, note: CA_ONLY });
+ 
+-    if (cmsFailed)
+-      return Response.json(
+-        { source: 'none', properties: [], count: 0, error: LOAD_ERROR },
+-        { status: 503, headers: { 'Cache-Control': 'no-store' } }
+-      );
+-    // CMS answered but lists no facilities with coordinates for this state.
+-    return Response.json({ source: 'cms', properties: [], count: 0 });
++  try {
++    const data = await loadLayerState(layer, state, requestOrigin(request));
++    return Response.json(
++      {
++        // 'snapshot' = our saved monthly copy of the official data
++        source: data.available ? 'snapshot' : 'none',
++        layer,
++        properties: data.properties,
++        count: data.properties.length,
++        dataDate: data.dataDate,
++        ...(data.available ? {} : { note: 'No saved data for this state yet.' }),
++      },
++      {
++        headers: {
++          'Cache-Control': 'public, max-age=0, must-revalidate',
++          // The data only changes monthly; let the CDN answer repeat requests.
++          'Netlify-CDN-Cache-Control': 'public, s-maxage=21600',
++          'Netlify-Vary': 'query=state|layer',
++        },
++      }
++    );
++  } catch (e) {
++    console.error('[Properties] saved data failed for', layer, state, e);
++    return Response.json(
++      { source: 'none', layer, properties: [], count: 0, error: LOAD_ERROR },
++      { status: 503, headers: { 'Cache-Control': 'no-store' } }
++    );
+   }
+-
+-  const dbProps = await fetchFromDB(undefined, city);
+-  if (dbProps.length > 0)
+-    return Response.json({ source: 'db', properties: dbProps, count: dbProps.length });
+-
+-  return Response.json({ source: 'none', properties: [], count: 0, note: CHOOSE_STATE });
+ }
+diff --git a/apps/web/src/app/map/page.tsx b/apps/web/src/app/map/page.tsx
+index 3a8fff3..a0faf3d 100644
+--- a/apps/web/src/app/map/page.tsx
++++ b/apps/web/src/app/map/page.tsx
+@@ -22,7 +22,7 @@ import {
+ } from 'lucide-react';
+ import { useQuery } from '@tanstack/react-query';
+ import dynamic from 'next/dynamic';
+-import type { Property, ComplianceStatus } from '@/data/mockProperties';
++import type { Property, ComplianceStatus, MapLayer } from '@/data/mockProperties';
+ import type { LayerId, LayerData } from '@/data/layerTypes';
+ import UrgencyBanner from '@/components/compliance/UrgencyBanner';
+ import PropertyProfilePanel from '@/components/compliance/PropertyProfilePanel';
+@@ -234,24 +234,75 @@ function TourModal({ onClose }: { onClose: () => void }) {
+ }
+ 
+ // ─── Constants ────────────────────────────────────────────────────────────────
+-const legendItems = [
+-  { shape: '●', color: 'text-green-600', label: 'Clean' },
+-  { shape: '▲', color: 'text-yellow-500', label: 'Citations' },
+-  { shape: '⬡', color: 'text-red-600', label: 'Violations' },
+-];
++/** The three map layers. Each reads its own saved data, refreshed once a month. */
++const LAYER_ORDER: MapLayer[] = ['carehomes', 'snf', 'hospice'];
+ 
+-const STATUS_FILTERS: { value: '' | ComplianceStatus; label: string }[] = [
+-  { value: '', label: 'All' },
+-  { value: 'clean', label: '● Clean' },
+-  { value: 'warning', label: '▲ Citations' },
+-  { value: 'critical', label: '⬡ Violations' },
++const LAYER_CONFIG: Record<
++  MapLayer,
++  {
++    label: string;
++    noun: string;
++    source: string;
++    pill: string;
++    /** green / yellow / red meaning for this layer */
++    statusLabels: [string, string, string];
++    statusLong: [string, string, string];
++  }
++> = {
++  carehomes: {
++    label: 'Care Homes',
++    noun: 'care homes',
++    source: 'California Department of Social Services, Community Care Licensing',
++    pill: 'State',
++    statusLabels: ['No citations', 'Citations', 'License action'],
++    statusLong: [
++      'Licensed, no citations or substantiated complaints on file',
++      'Citations or substantiated complaints on file',
++      'On probation, suspended or revocation pending',
++    ],
++  },
++  snf: {
++    label: 'Skilled Nursing',
++    noun: 'skilled nursing homes',
++    source: 'Centers for Medicare & Medicaid Services federal data',
++    pill: 'Medicare',
++    statusLabels: ['Clean', 'Citations', 'Violations'],
++    statusLong: ['Clean', 'Citations', 'Violations'],
++  },
++  hospice: {
++    label: 'Hospice',
++    noun: 'hospices',
++    source: 'Centers for Medicare & Medicaid Services hospice quality data',
++    pill: 'Medicare',
++    statusLabels: ['4 to 5 stars', '3 stars or not rated', '1 to 2 stars'],
++    statusLong: [
++      'Family rating 4 to 5 stars',
++      'Family rating 3 stars, or not yet rated',
++      'Family rating 1 to 2 stars',
++    ],
++  },
++};
++
++const STATUS_SHAPES: { value: ComplianceStatus; shape: string; color: string }[] = [
++  { value: 'clean', shape: '●', color: 'text-green-600' },
++  { value: 'warning', shape: '▲', color: 'text-yellow-500' },
++  { value: 'critical', shape: '⬡', color: 'text-red-600' },
+ ];
+ 
++/** The map draws one marker per record; keep very large layers responsive. */
++const MAX_PINS = 2500;
++const STATUS_RANK: Record<ComplianceStatus, number> = { critical: 0, warning: 1, clean: 2 };
++
++function isMapLayer(v: string | null): v is MapLayer {
++  return v === 'carehomes' || v === 'snf' || v === 'hospice';
++}
++
+ const US_STATES = STATE_CODES;
+ 
+ interface FetchResult {
+   /** cms = live CMS API, snapshot = static copy of CMS data, db = saved copy, none = nothing loaded */
+   source: 'cms' | 'snapshot' | 'db' | 'none' | 'mock';
++  layer?: MapLayer;
+   properties: Property[];
+   /** CMS processing date of the data (YYYY-MM-DD) */
+   dataDate?: string;
+@@ -271,14 +322,13 @@ function formatDataDate(d?: string): string | null {
+ }
+ 
+ const LOAD_ERROR_MESSAGE =
+-  'We could not load care home data right now. Please try again in a few minutes.';
++  'We could not load this data right now. Please try again in a few minutes.';
+ 
+-async function fetchProperties(state: string, city?: string): Promise<FetchResult> {
++async function fetchProperties(state: string, layer: MapLayer): Promise<FetchResult> {
+   try {
+     const params = new URLSearchParams();
+     if (state) params.set('state', state);
+-    // Pass city to API for server-side filtering when no state is specified
+-    if (city && !state) params.set('city', city);
++    params.set('layer', layer);
+     const res = await fetch(`/api/properties?${params.toString()}`);
+     const json = (await res.json().catch(() => null)) as FetchResult | null;
+     if (!res.ok || !json || json.error || !Array.isArray(json.properties)) {
+@@ -345,6 +395,8 @@ export default function MapPage() {
+   const [committedCity, setCommittedCity] = useState('');
+   const [stateFilter, setStateFilter] = useState('');
+   const [statusFilter, setStatusFilter] = useState<'' | ComplianceStatus>('');
++  // Which dataset the pins come from: Care Homes, Skilled Nursing or Hospice
++  const [mapLayer, setMapLayer] = useState<MapLayer>('snf');
+   const [activeLayers, setActiveLayers] = useState<Set<LayerId>>(new Set());
+   const [showTour, setShowTour] = useState(false);
+   // Tracks where the map should auto-fly (state center or city centroid)
+@@ -354,8 +406,15 @@ export default function MapPage() {
+   const [urlLoaded, setUrlLoaded] = useState(false);
+ 
+   const hasUserInput = !!(stateFilter || committedCity || searchQuery.trim());
+-  // Only hit the API once the user has chosen a state or committed a city pick
+-  const canFetch = !!(stateFilter || committedCity);
++  // Saved data is stored per state, so records load once a state is chosen
++  // (picking a city from the suggestions selects its state).
++  const canFetch = !!stateFilter;
++  const layerCfg = LAYER_CONFIG[mapLayer];
++  const changeLayer = useCallback((next: MapLayer) => {
++    setMapLayer(next);
++    setSelectedProperty(null);
++    setStatusFilter('');
++  }, []);
+ 
+   // Show tour on first visit
+   useEffect(() => {
+@@ -371,6 +430,8 @@ export default function MapPage() {
+   useEffect(() => {
+     const fromUrl = new URLSearchParams(window.location.search).get('state');
+     if (isStateCode(fromUrl)) setStateFilter(fromUrl.toUpperCase());
++    const layerFromUrl = new URLSearchParams(window.location.search).get('layer');
++    if (isMapLayer(layerFromUrl)) setMapLayer(layerFromUrl);
+     setUrlLoaded(true);
+   }, []);
+ 
+@@ -378,14 +439,18 @@ export default function MapPage() {
+   useEffect(() => {
+     if (!urlLoaded) return;
+     const params = new URLSearchParams(window.location.search);
+-    if ((params.get('state') ?? '') === stateFilter) return;
++    const layerParam = mapLayer === 'snf' ? '' : mapLayer;
++    if ((params.get('state') ?? '') === stateFilter && (params.get('layer') ?? '') === layerParam)
++      return;
+     if (stateFilter) params.set('state', stateFilter);
+     else params.delete('state');
++    if (layerParam) params.set('layer', layerParam);
++    else params.delete('layer');
+     const qs = params.toString();
+     router.replace(`${window.location.pathname}${qs ? `?${qs}` : ''}${window.location.hash}`, {
+       scroll: false,
+     });
+-  }, [stateFilter, urlLoaded, router]);
++  }, [stateFilter, mapLayer, urlLoaded, router]);
+ 
+   // ── Fit the map to the selected state; "All states" returns to the US view ─
+   useEffect(() => {
+@@ -426,8 +491,8 @@ export default function MapPage() {
+     isLoading,
+     refetch: refetchProperties,
+   } = useQuery<FetchResult>({
+-    queryKey: ['properties', stateFilter, committedCity],
+-    queryFn: () => fetchProperties(stateFilter, committedCity),
++    queryKey: ['properties', mapLayer, stateFilter],
++    queryFn: () => fetchProperties(stateFilter, mapLayer),
+     enabled: canFetch,
+     staleTime: 5 * 60 * 1000,
+     // no placeholderData — start truly empty
+@@ -514,13 +579,14 @@ export default function MapPage() {
+   const loadError = canFetch && !isLoading ? fetchResult?.error : undefined;
+   const hasCmsData = dataSource === 'cms' || dataSource === 'snapshot' || dataSource === 'db';
+   const dataDateLabel = formatDataDate(fetchResult?.dataDate);
+-  // Only claim "live" when the records really came from CMS on this request
+-  const sourceLabel =
+-    dataSource === 'cms'
+-      ? 'Live data from the Centers for Medicare & Medicaid Services federal database'
+-      : dataSource === 'snapshot'
+-        ? `Centers for Medicare & Medicaid Services federal data${dataDateLabel ? `, updated ${dataDateLabel}` : ''}`
+-        : 'Saved copy of Centers for Medicare & Medicaid Services federal data';
++  // Every layer is served from our saved copy, refreshed once a month
++  const sourceLabel = `${layerCfg.source}${dataDateLabel ? `, updated ${dataDateLabel}` : ''}`;
++  const layerNote = canFetch && !isLoading && !loadError ? fetchResult?.note : undefined;
++  const legendItems = STATUS_SHAPES.map((s, i) => ({ ...s, label: layerCfg.statusLong[i] }));
++  const statusFilters: { value: '' | ComplianceStatus; label: string }[] = [
++    { value: '', label: 'All' },
++    ...STATUS_SHAPES.map((s, i) => ({ value: s.value, label: `${s.shape} ${layerCfg.statusLabels[i]}` })),
++  ];
+ 
+   const filteredProperties = allProperties.filter((prop) => {
+     const q = searchQuery.toLowerCase();
+@@ -535,17 +601,24 @@ export default function MapPage() {
+     return matchesSearch && matchesStatus;
+   });
+ 
+-  // Pins shown on map — empty until user triggers a search
+-  const visibleProperties = hasUserInput ? filteredProperties : [];
++  // Pins shown on map — empty until user triggers a search. Very large
++  // layers show the most serious records first, up to MAX_PINS.
++  const matchedProperties = hasUserInput ? filteredProperties : [];
++  const pinsCapped = matchedProperties.length > MAX_PINS;
++  const visibleProperties = pinsCapped
++    ? [...matchedProperties]
++        .sort((a, b) => STATUS_RANK[a.status] - STATUS_RANK[b.status])
++        .slice(0, MAX_PINS)
++    : matchedProperties;
+ 
+   const handlePinClick = useCallback((property: Property) => {
+     setSelectedProperty(property);
+   }, []);
+ 
+   const hasFilters = searchQuery || stateFilter || statusFilter;
+-  const cleanCount = visibleProperties.filter((p) => p.status === 'clean').length;
+-  const warningCount = visibleProperties.filter((p) => p.status === 'warning').length;
+-  const criticalCount = visibleProperties.filter((p) => p.status === 'critical').length;
++  const cleanCount = matchedProperties.filter((p) => p.status === 'clean').length;
++  const warningCount = matchedProperties.filter((p) => p.status === 'warning').length;
++  const criticalCount = matchedProperties.filter((p) => p.status === 'critical').length;
+ 
+   return (
+     <div className="min-h-screen bg-white flex flex-col">
+@@ -625,6 +698,29 @@ export default function MapPage() {
+         className="bg-white border-b border-gray-200 px-3 md:px-6 py-2 flex flex-col gap-2 flex-shrink-0"
+         id="filter-bar"
+       >
++        {/* Layer toggle: which kind of care to show */}
++        <div
++          className="flex items-center gap-1 overflow-x-auto"
++          role="group"
++          aria-label="Choose the type of care to show on the map"
++        >
++          {LAYER_ORDER.map((id) => (
++            <button
++              key={id}
++              type="button"
++              onClick={() => changeLayer(id)}
++              aria-pressed={mapLayer === id}
++              className={`px-3.5 py-2 text-sm rounded-lg font-semibold transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-1 ${
++                mapLayer === id
++                  ? 'bg-[#2563EB] text-white'
++                  : 'bg-gray-100 text-gray-700 hover:bg-gray-200'
++              }`}
++            >
++              {LAYER_CONFIG[id].label}
++            </button>
++          ))}
++        </div>
++
+         {/* Row 1: Search + State + Clear */}
+         <div className="flex items-center gap-2">
+           <div className="relative flex-1 min-w-0">
+@@ -712,7 +808,7 @@ export default function MapPage() {
+             role="group"
+             aria-label="Filter by compliance status"
+           >
+-            {STATUS_FILTERS.map((f) => (
++            {statusFilters.map((f) => (
+               <button
+                 key={f.value}
+                 onClick={() => setStatusFilter(f.value)}
+@@ -732,7 +828,7 @@ export default function MapPage() {
+             {isLoading && <Loader2 size={12} className="text-blue-500 animate-spin" />}
+             {canFetch && !loadError && (
+               <span className="text-xs text-gray-400 whitespace-nowrap">
+-                {visibleProperties.length} found
++                {matchedProperties.length.toLocaleString()} found
+               </span>
+             )}
+             {!canFetch && (
+@@ -749,7 +845,7 @@ export default function MapPage() {
+                 }`}
+                 title={fetchResult?.note ?? sourceLabel}
+               >
+-                {dataSource === 'cms' ? '● Live' : '● Medicare'}
++                ● {layerCfg.pill}
+               </span>
+             )}
+           </div>
+@@ -840,7 +936,9 @@ export default function MapPage() {
+               role="alert"
+               className="bg-white/95 backdrop-blur border border-gray-200 rounded-2xl shadow-lg px-6 py-5 max-w-sm text-center mx-4 pointer-events-auto"
+             >
+-              <h3 className="text-sm font-bold text-gray-900 mb-2">Care home data unavailable</h3>
++              <h3 className="text-sm font-bold text-gray-900 mb-2">
++                {layerCfg.label} data unavailable
++              </h3>
+               <p className="text-xs text-gray-600 leading-relaxed mb-3">{loadError}</p>
+               <button
+                 onClick={() => refetchProperties()}
+@@ -852,6 +950,30 @@ export default function MapPage() {
+           </div>
+         )}
+ 
++        {/* Layer has no saved data for this state (e.g. Care Homes outside California) */}
++        {stateFilter && layerNote && allProperties.length === 0 && (
++          <div className="absolute inset-0 flex items-center justify-center z-10 pointer-events-none">
++            <div
++              role="status"
++              className="bg-white/95 backdrop-blur border border-gray-200 rounded-2xl shadow-lg px-6 py-5 max-w-sm text-center mx-4 pointer-events-auto"
++            >
++              <h3 className="text-sm font-bold text-gray-900 mb-2">{layerCfg.label}</h3>
++              <p className="text-xs text-gray-600 leading-relaxed">{layerNote}</p>
++            </div>
++          </div>
++        )}
++
++        {/* Large layers: say so when only part of the list is drawn */}
++        {pinsCapped && (
++          <div
++            role="status"
++            className="absolute top-3 left-1/2 -translate-x-1/2 z-10 bg-white/95 backdrop-blur border border-gray-200 rounded-xl shadow-sm px-3 py-2 text-xs text-gray-700 max-w-[90%] text-center"
++          >
++            Showing {MAX_PINS.toLocaleString()} of {matchedProperties.length.toLocaleString()}{' '}
++            {layerCfg.noun}, most serious first. Search a city to narrow the list.
++          </div>
++        )}
++
+         {/* Empty-state prompt — no state chosen yet, so no pins are shown */}
+         {!stateFilter && !isLoading && !loadError && visibleProperties.length === 0 && (
+           <div className="absolute inset-0 flex items-center justify-center z-10 pointer-events-none">
+@@ -890,8 +1012,8 @@ export default function MapPage() {
+                 </p>
+               </div>
+               <p className="text-xs text-gray-400 leading-relaxed">
+-                Or type a city name in the search box and pick it from the suggestions. Care home
+-                pins from the Centers for Medicare & Medicaid Services federal database will appear once you select a location.
++                Or type a city name in the search box and pick it from the suggestions. Pins for{' '}
++                {layerCfg.noun} will appear once you select a location.
+               </p>
+             </div>
+           </div>
+@@ -909,17 +1031,17 @@ export default function MapPage() {
+           <div className="absolute bottom-3 left-3 bg-white/95 backdrop-blur border border-gray-200 rounded-xl px-3 py-2 flex items-center gap-3 z-10 shadow-sm">
+             <div className="text-center">
+               <span className="text-sm font-semibold text-green-600">{cleanCount}</span>
+-              <p className="text-[10px] text-gray-400">Clean</p>
++              <p className="text-[10px] text-gray-400">{layerCfg.statusLabels[0]}</p>
+             </div>
+             <div className="w-px h-7 bg-gray-200" />
+             <div className="text-center">
+               <span className="text-sm font-semibold text-yellow-600">{warningCount}</span>
+-              <p className="text-[10px] text-gray-400">Citations</p>
++              <p className="text-[10px] text-gray-400">{layerCfg.statusLabels[1]}</p>
+             </div>
+             <div className="w-px h-7 bg-gray-200" />
+             <div className="text-center">
+               <span className="text-sm font-semibold text-red-600">{criticalCount}</span>
+-              <p className="text-[10px] text-gray-400">Critical</p>
++              <p className="text-[10px] text-gray-400">{layerCfg.statusLabels[2]}</p>
+             </div>
+             {activeLayers.has('medical') && medData && (
+               <>
+@@ -957,8 +1079,22 @@ export default function MapPage() {
+ 
+       {/* ══ STEP 2: COMPARISON — synced to selected location ══ */}
+       <div id="compare">
++        {mapLayer !== 'snf' && (
++          <p className="max-w-screen-xl mx-auto px-4 md:px-8 pt-6 text-sm text-gray-600">
++            Side-by-side comparison uses federal cost, staffing and quality scores, which are
++            published for skilled nursing homes only. Switch to{' '}
++            <button
++              type="button"
++              onClick={() => changeLayer('snf')}
++              className="text-blue-700 font-semibold underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded"
++            >
++              Skilled Nursing
++            </button>{' '}
++            to compare.
++          </p>
++        )}
+         <ComparisonGrid
+-          allProperties={allProperties}
++          allProperties={mapLayer === 'snf' ? allProperties : []}
+           selectedState={stateFilter}
+           selectedCity={committedCity}
+         />
+diff --git a/apps/web/src/components/compliance/LayerProfilePanel.tsx b/apps/web/src/components/compliance/LayerProfilePanel.tsx
+new file mode 100644
+index 0000000..a31c414
+--- /dev/null
++++ b/apps/web/src/components/compliance/LayerProfilePanel.tsx
+@@ -0,0 +1,174 @@
++'use client';
++
++import { X, ExternalLink, Star } from 'lucide-react';
++import type { Property, MeasureScore } from '@/data/mockProperties';
++
++interface Props {
++  property: Property;
++  onClose: () => void;
++}
++
++const PILL = {
++  clean: 'bg-green-50 border-green-200 text-green-700',
++  warning: 'bg-yellow-50 border-yellow-200 text-yellow-700',
++  critical: 'bg-red-50 border-red-200 text-red-700',
++};
++const DOT = { clean: 'bg-green-500', warning: 'bg-yellow-500', critical: 'bg-red-500' };
++
++function Row({ label, value }: { label: string; value: React.ReactNode }) {
++  return (
++    <div className="flex items-start justify-between gap-4 py-2 border-b border-gray-100 last:border-0">
++      <dt className="text-xs text-gray-500">{label}</dt>
++      <dd className="text-xs font-semibold text-gray-900 text-right">{value}</dd>
++    </div>
++  );
++}
++
++function Measures({ title, items, empty }: { title: string; items: MeasureScore[]; empty: string }) {
++  const period = items.find((m) => m.period)?.period;
++  return (
++    <section className="px-5 py-4 border-b border-gray-100">
++      <h3 className="text-sm font-semibold text-gray-900 mb-1">{title}</h3>
++      {period && <p className="text-[11px] text-gray-400 mb-2">Measured {period}</p>}
++      {items.length === 0 ? (
++        <p className="text-xs text-gray-500">{empty}</p>
++      ) : (
++        <dl>
++          {items.map((m) => (
++            <Row key={m.name} label={m.name} value={`${m.score}${m.unit ?? ''}`} />
++          ))}
++        </dl>
++      )}
++    </section>
++  );
++}
++
++/** Profile panel for the Care Homes and Hospice layers. */
++export default function LayerProfilePanel({ property, onClose }: Props) {
++  const d = property.detail ?? {};
++  const isHospice = property.layer === 'hospice';
++  const statusLabel = isHospice
++    ? d.stars
++      ? `Family rating: ${d.stars} of 5 stars`
++      : 'Family rating not yet available'
++    : `License status: ${d.licenseStatus ?? 'Unknown'}`;
++
++  return (
++    <div
++      className="absolute top-0 right-0 h-full w-full md:w-[380px] bg-white border-l border-gray-200 flex flex-col z-30 overflow-hidden"
++      role="dialog"
++      aria-label={`Profile for ${property.name}`}
++    >
++      <div className="flex items-start justify-between p-5 border-b border-gray-200">
++        <div className="flex-1 min-w-0 pr-3">
++          <p className="text-[11px] font-semibold uppercase tracking-wide text-blue-700 mb-1">
++            {d.facilityType ?? (isHospice ? 'Hospice' : 'Care Home')}
++          </p>
++          <h2 className="text-base font-semibold text-gray-900 leading-tight">{property.name}</h2>
++          <p className="text-xs text-gray-500 mt-0.5">
++            {property.address}, {property.city}, {property.state}
++          </p>
++          {d.phone && <p className="text-xs text-gray-500 mt-0.5">{d.phone}</p>}
++          <span
++            className={`mt-2 inline-flex items-center gap-1.5 border rounded-full px-3 py-1 text-xs ${PILL[property.status]}`}
++          >
++            {isHospice ? (
++              <Star size={11} aria-hidden="true" />
++            ) : (
++              <span className={`w-1.5 h-1.5 rounded-full ${DOT[property.status]}`} />
++            )}
++            {statusLabel}
++          </span>
++        </div>
++        <button
++          onClick={onClose}
++          className="flex-shrink-0 p-1.5 rounded-lg hover:bg-gray-100 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
++          aria-label="Close profile"
++        >
++          <X size={16} className="text-gray-500" />
++        </button>
++      </div>
++
++      <div className="flex-1 overflow-y-auto">
++        {!isHospice && (
++          <>
++            <section className="px-5 py-4 border-b border-gray-100">
++              <h3 className="text-sm font-semibold text-gray-900 mb-2">License</h3>
++              <dl>
++                <Row label="License status" value={d.licenseStatus ?? 'Unknown'} />
++                <Row label="Licensed bed capacity" value={d.capacity ?? 'Not reported'} />
++                {d.licensedSince && <Row label="First licensed" value={d.licensedSince} />}
++                {property.operator && <Row label="Licensee" value={property.operator} />}
++                {d.county && <Row label="County" value={d.county} />}
++              </dl>
++            </section>
++            <section className="px-5 py-4 border-b border-gray-100">
++              <h3 className="text-sm font-semibold text-gray-900 mb-2">State Inspection Record</h3>
++              <dl>
++                <Row label="Total inspection visits" value={d.visits?.total ?? 0} />
++                <Row label="Routine inspections" value={d.visits?.inspection ?? 0} />
++                <Row label="Complaint visits" value={d.visits?.complaint ?? 0} />
++                <Row label="Substantiated complaint allegations" value={d.substantiated ?? 0} />
++                <Row label="Type A citations (most serious)" value={d.citationsA ?? 0} />
++                <Row label="Type B citations" value={d.citationsB ?? 0} />
++                {d.lastVisit && <Row label="Last visit" value={d.lastVisit} />}
++              </dl>
++              <p className="text-[11px] text-gray-400 mt-2 leading-relaxed">
++                Counts cover the period the state publishes on its transparency website. Read the
++                official write-ups for dates and details.
++              </p>
++            </section>
++          </>
++        )}
++
++        {isHospice && (
++          <>
++            <Measures
++              title="Clinical Quality"
++              items={d.quality ?? []}
++              empty="This hospice has no published clinical quality scores yet."
++            />
++            <Measures
++              title="Family Caregiver Survey"
++              items={d.survey ?? []}
++              empty="This hospice has no published family survey scores yet."
++            />
++            <section className="px-5 py-4 border-b border-gray-100">
++              <h3 className="text-sm font-semibold text-gray-900 mb-2">About</h3>
++              <dl>
++                {property.operator && <Row label="Ownership" value={property.operator} />}
++                {d.certified && <Row label="Medicare certified" value={d.certified} />}
++                {d.county && <Row label="County" value={d.county} />}
++              </dl>
++            </section>
++          </>
++        )}
++
++        {(d.links ?? []).length > 0 && (
++          <section className="px-5 py-4 border-b border-gray-100 flex flex-col gap-2">
++            {(d.links ?? []).map((l) => (
++              <a
++                key={l.url}
++                href={l.url}
++                target="_blank"
++                rel="noopener noreferrer"
++                className="inline-flex items-center justify-center gap-2 bg-[#2563EB] hover:bg-blue-700 text-white text-xs font-semibold px-4 py-3 rounded-xl transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2"
++              >
++                {l.label}
++                <ExternalLink size={12} aria-hidden="true" />
++                <span className="sr-only">(opens in a new tab)</span>
++              </a>
++            ))}
++          </section>
++        )}
++
++        <p className="px-5 py-4 text-[11px] text-gray-400 leading-relaxed">
++          {isHospice
++            ? 'Source: Centers for Medicare & Medicaid Services Hospice Provider Data and the CAHPS Hospice Survey. The star color reflects family survey ratings only. It is not a record of violations.'
++            : 'Source: California Department of Social Services, Community Care Licensing Division.'}{' '}
++          Our copy of this data is refreshed once a month.
++        </p>
++      </div>
++    </div>
++  );
++}
+diff --git a/apps/web/src/components/compliance/PropertyProfilePanel.tsx b/apps/web/src/components/compliance/PropertyProfilePanel.tsx
+index 60bfdec..15acda9 100644
+--- a/apps/web/src/components/compliance/PropertyProfilePanel.tsx
++++ b/apps/web/src/components/compliance/PropertyProfilePanel.tsx
+@@ -3,6 +3,7 @@
+ import { X, ArrowRight, TrendingDown, TrendingUp, Minus } from 'lucide-react';
+ import type { Property } from '@/data/mockProperties';
+ import { KAJABI_URLS } from '@/lib/kajabi';
++import LayerProfilePanel from '@/components/compliance/LayerProfilePanel';
+ 
+ interface Props {
+   property: Property;
+@@ -54,6 +55,10 @@ const statusConfig = {
+ };
+ 
+ export default function PropertyProfilePanel({ property, onClose }: Props) {
++  // Care Homes and Hospice have their own fields and official record links
++  if (property.layer === 'carehomes' || property.layer === 'hospice')
++    return <LayerProfilePanel property={property} onClose={onClose} />;
++
+   const sc = statusConfig[property.status];
+ 
+   const cta =
+diff --git a/apps/web/src/data/mockProperties.ts b/apps/web/src/data/mockProperties.ts
+index fc3c03a..6af40d1 100644
+--- a/apps/web/src/data/mockProperties.ts
++++ b/apps/web/src/data/mockProperties.ts
+@@ -33,6 +33,42 @@ export interface Property {
+   inspectionHistory: InspectionRecord[];
+   valueScore: number;
+   qualityScore: number;
++  /** Which map layer this record belongs to. Absent = skilled nursing. */
++  layer?: MapLayer;
++  /** Extra detail for the Care Homes and Hospice layers. */
++  detail?: LayerDetail;
++}
++
++export type MapLayer = 'snf' | 'carehomes' | 'hospice';
++
++export interface MeasureScore {
++  name: string;
++  score: number;
++  unit?: string;
++  period?: string;
++}
++
++export interface LayerDetail {
++  facilityType?: string;
++  county?: string;
++  phone?: string;
++  /** Care homes (California Department of Social Services) */
++  capacity?: number;
++  licenseStatus?: string;
++  licensedSince?: string;
++  lastVisit?: string;
++  visits?: { inspection: number; complaint: number; other: number; total: number };
++  substantiated?: number;
++  totalAllegations?: number;
++  citationsA?: number;
++  citationsB?: number;
++  /** Hospice (Centers for Medicare & Medicaid Services) */
++  stars?: number | null;
++  quality?: MeasureScore[];
++  survey?: MeasureScore[];
++  certified?: string;
++  /** Official record link(s) shown as buttons */
++  links?: { label: string; url: string }[];
+ }
+ 
+ /**
+diff --git a/apps/web/src/lib/server/cms.ts b/apps/web/src/lib/server/cms.ts
+index b5e0253..63c20af 100644
+--- a/apps/web/src/lib/server/cms.ts
++++ b/apps/web/src/lib/server/cms.ts
+@@ -232,7 +232,7 @@ interface SnapshotFile {
+   rows: unknown[][];
+ }
+ 
+-async function loadSnapshot(state: string, origin: string): Promise<CMSStateData> {
++export async function loadSnapshot(state: string, origin: string): Promise<CMSStateData> {
+   const res = await fetch(`${origin}/data/cms/${state}.json`, {
+     signal: AbortSignal.timeout(10000),
+   });
+@@ -250,6 +250,16 @@ async function loadSnapshot(state: string, origin: string): Promise<CMSStateData
+ 
+ async function loadState(state: string, origin?: string): Promise<CMSStateData> {
+   const errors: string[] = [];
++  // Saved monthly copy first: visitor requests must not pull from the federal
++  // site. Live access below is only a last resort if the saved copy is missing.
++  if (origin) {
++    try {
++      const snap = await loadSnapshot(state, origin);
++      if (snap.properties.length > 0) return snap;
++    } catch (e) {
++      errors.push(`saved copy: ${e instanceof Error ? e.message : String(e)}`);
++    }
++  }
+   const attempts: [string, PageFetcher][] = [['direct', directPage]];
+   if (origin) attempts.push(['edge proxy', proxyPage(origin)]);
+ 
+diff --git a/apps/web/src/lib/server/layers.ts b/apps/web/src/lib/server/layers.ts
+new file mode 100644
+index 0000000..b1ce4f0
+--- /dev/null
++++ b/apps/web/src/lib/server/layers.ts
+@@ -0,0 +1,165 @@
++/**
++ * Server-side access to the map's saved data, one folder per layer under
++ * public/data:
++ *   cms/        skilled nursing  (Centers for Medicare & Medicaid Services)
++ *   carehomes/  California care homes (Department of Social Services)
++ *   hospice/    hospices (Medicare + California Department of Public Health)
++ *
++ * These files are refreshed once a month by the GitHub workflow
++ * .github/workflows/monthly-data-refresh.yml. Nothing here calls an outside
++ * data source: visitor requests only ever read the saved files.
++ */
++import type { ComplianceStatus, MapLayer, Property, MeasureScore } from '@/data/mockProperties';
++import { loadSnapshot } from '@/lib/server/cms';
++
++export const LAYERS: MapLayer[] = ['carehomes', 'snf', 'hospice'];
++
++export function parseLayer(v: string | null | undefined): MapLayer {
++  return v === 'carehomes' || v === 'hospice' ? v : 'snf';
++}
++
++export interface LayerStateData {
++  properties: Property[];
++  dataDate?: string;
++  /** false when this layer has no saved data for the state */
++  available: boolean;
++}
++
++/** Cal Health Find: California Department of Public Health facility lookup. */
++export const CAL_HEALTH_FIND_URL = 'https://www.cdph.ca.gov/Programs/CHCQ/LCP/CalHealthFind/Pages/Home.aspx';
++
++const BASE: Omit<Property, 'id' | 'name' | 'address' | 'city' | 'state' | 'lat' | 'lng' | 'status'> = {
++  citationCount: 0,
++  deficiencyTypes: [],
++  staffingRatio: 'Not reported',
++  cnaPattern: '',
++  weekendCoverage: '',
++  fallRate: 0,
++  rehospitalizationRate: 0,
++  pressureInjuryRate: 0,
++  monthlyFee: 0,
++  operator: '',
++  ownershipChain: '',
++  revenuePerBed: 0,
++  remoteMonitorRank: 'medium',
++  inspectionHistory: [],
++  valueScore: 0,
++  qualityScore: 0,
++};
++
++/* eslint-disable @typescript-eslint/no-explicit-any */
++function careHome(f: any): Property {
++  const citations = (f.citationsA ?? 0) + (f.citationsB ?? 0);
++  const status: ComplianceStatus = /probation|suspend|revocation/i.test(f.licenseStatus ?? '')
++    ? 'critical'
++    : citations > 0 || (f.substantiated ?? 0) > 0
++      ? 'warning'
++      : 'clean';
++  const flags: string[] = [];
++  if (status === 'critical') flags.push(`License status: ${f.licenseStatus}`);
++  if (f.citationsA) flags.push(`${f.citationsA} Type A citation${f.citationsA === 1 ? '' : 's'}`);
++  if (f.citationsB) flags.push(`${f.citationsB} Type B citation${f.citationsB === 1 ? '' : 's'}`);
++  if (f.substantiated) flags.push(`${f.substantiated} substantiated complaint allegation${f.substantiated === 1 ? '' : 's'}`);
++  return {
++    ...BASE,
++    id: `ca-${f.id}`,
++    name: f.name,
++    address: f.address,
++    city: f.city,
++    state: 'CA',
++    lat: f.lat,
++    lng: f.lng,
++    status,
++    citationCount: citations,
++    deficiencyTypes: flags,
++    operator: f.licensee ?? '',
++    ownershipChain: f.licensee ?? '',
++    layer: 'carehomes',
++    detail: {
++      facilityType: f.kind === 'arf' ? 'Adult Residential (adults 18 to 59)' : 'Residential Care for the Elderly',
++      county: f.county,
++      capacity: f.capacity,
++      licenseStatus: f.licenseStatus,
++      licensedSince: f.licensedSince,
++      lastVisit: f.lastVisit,
++      visits: f.visits,
++      substantiated: f.substantiated ?? 0,
++      totalAllegations: f.totalAllegations ?? 0,
++      citationsA: f.citationsA ?? 0,
++      citationsB: f.citationsB ?? 0,
++      links: f.detailUrl
++        ? [{ label: 'View Official State Inspection & Citation Notes', url: f.detailUrl }]
++        : [],
++    },
++  };
++}
++
++function hospice(f: any, state: string): Property {
++  const stars: number | null = typeof f.stars === 'number' ? f.stars : null;
++  // Colour reflects the family caregiver star rating only. It is not a violation record.
++  const status: ComplianceStatus = stars == null ? 'warning' : stars >= 4 ? 'clean' : stars >= 3 ? 'warning' : 'critical';
++  const links: { label: string; url: string }[] = [];
++  if (state === 'CA')
++    links.push({ label: 'View State Deficiency Reports on Cal Health Find', url: CAL_HEALTH_FIND_URL });
++  return {
++    ...BASE,
++    id: `hospice-${f.id}`,
++    name: f.name,
++    address: f.address,
++    city: f.city,
++    state,
++    lat: f.lat,
++    lng: f.lng,
++    status,
++    operator: f.ownership ?? '',
++    ownershipChain: f.ownership ?? '',
++    qualityScore: stars ? Math.round((stars / 5) * 100) : 0,
++    layer: 'hospice',
++    detail: {
++      facilityType: 'Hospice',
++      county: f.county,
++      phone: f.phone,
++      stars,
++      quality: (f.quality ?? []) as MeasureScore[],
++      survey: (f.survey ?? []) as MeasureScore[],
++      certified: f.certified,
++      links,
++    },
++  };
++}
++/* eslint-enable @typescript-eslint/no-explicit-any */
++
++const cache = new Map<string, { at: number; data: LayerStateData }>();
++const TTL_MS = 6 * 60 * 60 * 1000;
++
++async function loadFile(layer: 'carehomes' | 'hospice', state: string, origin: string): Promise<LayerStateData> {
++  const res = await fetch(`${origin}/data/${layer}/${state}.json`, { signal: AbortSignal.timeout(15000) });
++  if (res.status === 404) return { properties: [], available: false };
++  if (!res.ok) throw new Error(`Saved ${layer} data ${res.status}`);
++  const json = (await res.json()) as { dataDate?: string; facilities?: unknown[] };
++  const list = Array.isArray(json.facilities) ? json.facilities : [];
++  const properties = list.map((f) => (layer === 'carehomes' ? careHome(f) : hospice(f, state)));
++  return { properties, dataDate: json.dataDate ?? undefined, available: true };
++}
++
++/** Saved records for one layer and state. Never calls an outside data source. */
++export async function loadLayerState(layer: MapLayer, rawState: string, origin: string): Promise<LayerStateData> {
++  const state = rawState.trim().toUpperCase();
++  const key = `${layer}:${state}`;
++  const hit = cache.get(key);
++  if (hit && Date.now() - hit.at < TTL_MS) return hit.data;
++
++  let data: LayerStateData;
++  if (layer === 'snf') {
++    const snap = await loadSnapshot(state, origin);
++    data = {
++      properties: snap.properties.map((p) => ({ ...p, layer: 'snf' as const })),
++      dataDate: snap.dataDate,
++      available: snap.properties.length > 0,
++    };
++  } else {
++    data = await loadFile(layer, state, origin);
++  }
++  if (data.properties.length > 0) cache.set(key, { at: Date.now(), data });
++  return data;
++}
